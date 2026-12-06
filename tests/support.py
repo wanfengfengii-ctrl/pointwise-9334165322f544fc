@@ -12,6 +12,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, build_opener, ProxyHandler
 
 from desk.reconcile import LinkUnavailable
+from projection.screen import initialize_screen_database, make_screen_handler
+from projection.stage import HttpScreenLink, ProjectionContext
 from viewer.http_service import DatabaseStartLink, initialize_database, make_handler
 
 
@@ -195,6 +197,182 @@ class Lab:
 class HttpCase(unittest.TestCase):
     def setUp(self):
         self.lab = self.enterContext(Lab())
+
+
+THREE_CELL_SLIDE = {
+    'slide_id': 'three-cells', 'version': 'v1',
+    'bounds': {'min_x': 0, 'max_x': 2, 'min_y': 0, 'max_y': 0},
+    'observable': [[0, 0], [1, 0], [2, 0]],
+}
+
+
+def three_cell_lesson(session):
+    return {'session': session, 'slide_id': 'three-cells', 'version': 'v1', 'origin': [0, 0],
+            'route': [{'axis': 'x', 'start': [0, 0], 'end': [2, 0]}]}
+
+
+class ProjectionLab:
+    """In-process stage + screen pair wired over HTTP like the two-node fixture."""
+
+    def __init__(self, policy='offer'):
+        self.temp = tempfile.TemporaryDirectory(prefix='projection-lab-')
+        root = Path(self.temp.name)
+        self.stage_path = root / 'stage.sqlite3'
+        self.screen_path = root / 'screen.sqlite3'
+        self.policy = policy
+        self.screen_link = HttpScreenLink(None)
+        self.stage_server = None
+        self.screen_server = None
+        self.stage_thread = None
+        self.screen_thread = None
+        self.stage_url = None
+        self.screen_url = None
+
+    def __enter__(self):
+        try:
+            self.start_screen()
+            self.start_stage()
+        except BaseException:
+            self.temp.cleanup()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.stop()
+        finally:
+            self.temp.cleanup()
+
+    @staticmethod
+    def _serve(server):
+        return threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02},
+                                daemon=True)
+
+    def start_screen(self):
+        initialize_screen_database(self.screen_path)
+        self.screen_server = ThreadingHTTPServer(('127.0.0.1', 0), make_screen_handler(self.screen_path))
+        self.screen_url = f'http://127.0.0.1:{self.screen_server.server_port}'
+        self.screen_link.origin = self.screen_url
+        self.screen_thread = self._serve(self.screen_server)
+        self.screen_thread.start()
+
+    def start_stage(self):
+        initialize_database(self.stage_path)
+        projection = ProjectionContext(self.policy, self.screen_link)
+        self.stage_server = ThreadingHTTPServer(('127.0.0.1', 0),
+                                                make_handler(self.stage_path, projection=projection))
+        self.stage_url = f'http://127.0.0.1:{self.stage_server.server_port}'
+        self.stage_thread = self._serve(self.stage_server)
+        self.stage_thread.start()
+
+    @staticmethod
+    def _halt(server, thread):
+        if server is not None:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def stop_screen(self):
+        self._halt(self.screen_server, self.screen_thread)
+        self.screen_server = None
+
+    def stop_stage(self):
+        self._halt(self.stage_server, self.stage_thread)
+        self.stage_server = None
+
+    def stop(self):
+        self.stop_stage()
+        self.stop_screen()
+
+    def restart_screen(self):
+        self.stop_screen()
+        self.start_screen()
+
+    def restart_stage(self):
+        self.stop_stage()
+        self.start_stage()
+
+    def call(self, base, method, path, *, payload=None, query=None, expect=200):
+        url = (self.stage_url if base == 'stage' else self.screen_url) + path
+        if query is not None:
+            url += '?' + urlencode(query)
+        data = None if payload is None else json.dumps(payload).encode('utf-8')
+        request = Request(url, data=data, method=method, headers={'Content-Type': 'application/json'})
+        opener = build_opener(ProxyHandler({}))
+        try:
+            response = opener.open(request, timeout=15)
+        except HTTPError as error:
+            response = error
+        with response:
+            status = response.getcode()
+            result = json.load(response)
+        if status != expect:
+            raise AssertionError(f'{method} {base} {path}: expected HTTP {expect}, got {status}: {result}')
+        return result
+
+    def stage(self, method, path, expect=200, **payload):
+        return self.call('stage', method, path, payload=payload, expect=expect)
+
+    def screen(self, method, path, expect=200, **payload):
+        return self.call('screen', method, path, payload=payload, expect=expect)
+
+    def stage_get(self, path, expect=200, **query):
+        return self.call('stage', 'GET', path, query=query, expect=expect)
+
+    def screen_get(self, path, expect=200, **query):
+        return self.call('screen', 'GET', path, query=query, expect=expect)
+
+    def prepare(self, session='tour'):
+        self.stage('POST', '/slides', **THREE_CELL_SLIDE)
+        manifest = self.stage('POST', '/lessons', **three_cell_lesson(session))['manifest']
+        self.stage('POST', '/load', manifest=manifest)
+
+    def enable(self, session='tour', expect=200):
+        return self.stage('POST', '/projection', expect=expect, session=session)
+
+    def hold(self, request_id, sequence, session='tour', expect=200):
+        return self.stage('POST', '/projection/hold', expect=expect,
+                          session=session, request_id=request_id, sequence=sequence)
+
+    def offer(self, offer_id, session='tour', expect=200):
+        return self.stage('POST', '/projection/offer', expect=expect,
+                          session=session, offer_id=offer_id)
+
+    def install(self, offer, session='tour', expect=200):
+        return self.screen('POST', '/projection/install', expect=expect, session=session, offer=offer)
+
+    def show(self, show_id, session='tour', expect=200):
+        return self.screen('POST', '/projection/show', expect=expect, session=session, show_id=show_id)
+
+    def receipts(self, session='tour'):
+        return self.screen_get('/projection/receipts', session=session)['receipts']
+
+    def reconcile(self, receipt, session='tour', expect=200):
+        return self.stage('POST', '/projection/reconcile', expect=expect,
+                          session=session, receipt=receipt)
+
+    def projection(self, session='tour', expect=200):
+        return self.stage_get('/projection', expect=expect, session=session)
+
+    def close(self, receipt_id, session='tour', expect=200):
+        return self.stage('POST', '/close', expect=expect, session=session, receipt_id=receipt_id)
+
+    def walk(self, session='tour', target=2, request_id='R'):
+        move = self.stage('POST', '/moves', session=session, request_id=request_id,
+                          axis='x', target=target)
+        assert move['status'] == 'started', move
+        observations = []
+        for _ in range(target):
+            stepped = self.stage('POST', '/step', session=session, axis='x')
+            observations.append(stepped['observation'])
+        return observations
+
+
+class ProjectionCase(unittest.TestCase):
+    policy = 'offer'
+
+    def setUp(self):
+        self.lab = self.enterContext(ProjectionLab(self.policy))
 
 
 def observation(sequence, x, y, request_id, axis):

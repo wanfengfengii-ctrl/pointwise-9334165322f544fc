@@ -47,6 +47,16 @@ def append_observation(db: sqlite3.Connection, session: str, center: Cell,
     return Observation(sequence, center, request_id, axis)
 
 
+def read_observation(db: sqlite3.Connection, session: str, sequence: int) -> Observation | None:
+    row = db.execute('''
+        SELECT sequence, x, y, request_id, axis FROM observations
+        WHERE session = ? AND sequence = ?
+    ''', (session, sequence)).fetchone()
+    if row is None:
+        return None
+    return Observation(row['sequence'], (row['x'], row['y']), row['request_id'], row['axis'])
+
+
 def read_observations_through(db: sqlite3.Connection, session: str,
                               sequence: int) -> tuple[Observation, ...]:
     rows = db.execute('''

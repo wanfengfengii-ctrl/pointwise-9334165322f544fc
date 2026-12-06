@@ -14,12 +14,22 @@ from desk.reconcile import StartLink, move_status
 from desk.requests import init_movement_requests
 from lesson.freeze import freeze_lesson
 from lesson.releases import init_lesson_releases
+from projection.stage import (
+    ProjectionContext,
+    enable_projection,
+    init_projection_tables,
+    issue_offer,
+    projection_status,
+    reconcile_receipt,
+    request_hold,
+)
 from slide.catalog import register_slide
 from slide.grid import BusinessError
 from slide.versions import init_slide_versions
 from viewer.load import load_lesson
 from viewer.motion import StartDecision, init_active_tracks, try_start
 from viewer.observations import init_observations
+from viewer.outcome import Outcome
 from viewer.progress import step, view
 from viewer.sessions import init_viewer_sessions
 from viewer.start_log import ActualStart, init_actual_starts, lookup_actual_start
@@ -44,6 +54,7 @@ def initialize_database(path: str | Path) -> None:
         init_movement_receipts(db)
         init_observations(db)
         init_observation_records(db)
+        init_projection_tables(db)
 
 
 class DatabaseStartLink:
@@ -64,16 +75,26 @@ def _load_response(db: sqlite3.Connection, manifest: object) -> dict:
     return {'status': 'loaded', **view(db, loaded.session)}
 
 
+# Each route maps to (operation, expected fields, injector tags). Injector tags
+# name the extra leading arguments the handler resolves for the operation.
 ROUTES = {
-    ('POST', '/slides'): (register_slide, ('slide_id', 'version', 'bounds', 'observable')),
-    ('POST', '/lessons'): (freeze_lesson, ('session', 'slide_id', 'version', 'origin', 'route')),
-    ('POST', '/load'): (_load_response, ('manifest',)),
-    ('POST', '/moves'): (move, ('session', 'request_id', 'axis', 'target')),
-    ('GET', '/moves'): (move_status, ('session', 'request_id')),
-    ('POST', '/step'): (step, ('session', 'axis')),
-    ('GET', '/view'): (view, ('session',)),
-    ('POST', '/close'): (close_run, ('session', 'receipt_id')),
-    ('GET', '/records'): (read_record, ('receipt_id',)),
+    ('POST', '/slides'): (register_slide, ('slide_id', 'version', 'bounds', 'observable'), ()),
+    ('POST', '/lessons'): (freeze_lesson, ('session', 'slide_id', 'version', 'origin', 'route'), ()),
+    ('POST', '/load'): (_load_response, ('manifest',), ()),
+    ('POST', '/moves'): (move, ('session', 'request_id', 'axis', 'target'), ('start',)),
+    ('GET', '/moves'): (move_status, ('session', 'request_id'), ('start',)),
+    ('POST', '/step'): (step, ('session', 'axis'), ()),
+    ('GET', '/view'): (view, ('session',), ()),
+    ('POST', '/close'): (close_run, ('session', 'receipt_id'), ('projection',)),
+    ('GET', '/records'): (read_record, ('receipt_id',), ()),
+}
+
+PROJECTION_ROUTES = {
+    ('POST', '/projection'): (enable_projection, ('session',), ('projection',)),
+    ('POST', '/projection/hold'): (request_hold, ('session', 'request_id', 'sequence'), ('projection',)),
+    ('POST', '/projection/offer'): (issue_offer, ('session', 'offer_id'), ('projection',)),
+    ('POST', '/projection/reconcile'): (reconcile_receipt, ('session', 'receipt'), ('projection',)),
+    ('GET', '/projection'): (projection_status, ('session',), ('projection',)),
 }
 
 _ERROR_STATUS = {
@@ -87,12 +108,16 @@ _ERROR_STATUS = {
     'move_conflict': 409,
     'start_mismatch': 409,
     'record_conflict': 409,
+    'projection_conflict': 409,
+    'hold_conflict': 409,
+    'offer_conflict': 409,
+    'install_conflict': 409,
+    'show_conflict': 409,
+    'reconcile_conflict': 409,
 }
 
 
-def make_handler(path: str | Path, start_link: StartLink | None = None) -> type[BaseHTTPRequestHandler]:
-    link = DatabaseStartLink(path) if start_link is None else start_link
-
+def make_routes_handler(path: str | Path, routes: dict, injectors: dict) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             self._handle('GET')
@@ -107,14 +132,14 @@ def make_handler(path: str | Path, start_link: StartLink | None = None) -> type[
         def _handle(self, method: str) -> None:
             try:
                 url = urlsplit(self.path)
-                route = ROUTES.get((method, url.path))
+                route = routes.get((method, url.path))
                 if route is None:
                     raise BusinessError('not_found', 'No such HTTP endpoint')
-                operation, fields = route
+                operation, fields, tags = route
                 payload = self._arguments(method, url.query)
                 if set(payload) != set(fields):
                     raise ValueError('Expected exactly these fields: ' + ', '.join(fields))
-                arguments = (link,) if operation in (move, move_status) else ()
+                arguments = tuple(injectors[tag] for tag in tags)
                 with closing(_connect(path)) as db:
                     result = operation(db, *arguments, **payload)
             except ValueError as error:
@@ -126,7 +151,10 @@ def make_handler(path: str | Path, start_link: StartLink | None = None) -> type[
             except sqlite3.Error:
                 self._json(503, {'error': 'database_unavailable', 'message': 'Database operation failed'})
             else:
-                self._json(200, result)
+                if isinstance(result, Outcome):
+                    self._json(result.status, result.payload)
+                else:
+                    self._json(200, result)
 
         def _arguments(self, method: str, query: str) -> dict:
             if method == 'GET':
@@ -153,6 +181,15 @@ def make_handler(path: str | Path, start_link: StartLink | None = None) -> type[
             self.wfile.write(content)
 
     return Handler
+
+
+def make_handler(path: str | Path, start_link: StartLink | None = None,
+                 projection: ProjectionContext | None = None) -> type[BaseHTTPRequestHandler]:
+    link = DatabaseStartLink(path) if start_link is None else start_link
+    routes = dict(ROUTES)
+    if projection is not None:
+        routes.update(PROJECTION_ROUTES)
+    return make_routes_handler(path, routes, {'start': link, 'projection': projection})
 
 
 def main() -> None:

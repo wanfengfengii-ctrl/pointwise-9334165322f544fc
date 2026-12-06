@@ -40,10 +40,11 @@ def call(origin, method, path, *, payload=None, query=None, expect=200):
 
 
 class Node:
-    def __init__(self, role, database, peer=None):
+    def __init__(self, role, database, peer=None, policy=None):
         self.role = role
         self.database = database
         self.peer = peer
+        self.policy = policy
         self.process = None
         self.url = None
 
@@ -54,6 +55,8 @@ class Node:
                 "--db", str(self.database)]
         if self.peer is not None:
             argv.extend(("--peer", self.peer))
+        if self.policy is not None:
+            argv.extend(("--policy", self.policy))
         self.process = subprocess.Popen(argv, cwd=ROOT, stdout=subprocess.PIPE)
         try:
             stdout = self.process.stdout
@@ -183,14 +186,33 @@ class Relay:
         self.thread.join()
 
 
-def prepare(origin):
+def prepare(origin, session="tour"):
     slide = {"slide_id": "three-cells", "version": "v1", "observable": [[0, 0], [1, 0], [2, 0]],
              "bounds": {"min_x": 0, "max_x": 2, "min_y": 0, "max_y": 0}}
-    lesson = {"session": "tour", "slide_id": "three-cells", "version": "v1", "origin": [0, 0],
+    lesson = {"session": session, "slide_id": "three-cells", "version": "v1", "origin": [0, 0],
               "route": [{"axis": "x", "start": [0, 0], "end": [2, 0]}]}
     call(origin, "POST", "/slides", payload=slide)
     manifest = call(origin, "POST", "/lessons", payload=lesson)["manifest"]
     call(origin, "POST", "/load", payload={"manifest": manifest})
+
+
+def walk_out(origin, session, target=2):
+    move = call(origin, "POST", "/moves",
+                payload={"session": session, "request_id": "R", "axis": "x", "target": target})
+    if move["status"] != "started":
+        raise AssertionError(move)
+    observations = []
+    for _ in range(target):
+        stepped = call(origin, "POST", "/step", payload={"session": session, "axis": "x"})
+        observations.append(stepped["observation"])
+    return observations
+
+
+def reconcile_all(stage_url, screen_url, session):
+    receipts = call(screen_url, "GET", "/projection/receipts", query={"session": session})["receipts"]
+    for receipt in receipts:
+        call(stage_url, "POST", "/projection/reconcile", payload={"session": session, "receipt": receipt})
+    return receipts
 
 
 def exercise():
@@ -244,6 +266,211 @@ def exercise():
                 print(json.dumps(result, ensure_ascii=False))
 
 
+def projection_exercise():
+    """Permit-cutoff drill: hold, show, reconcile and sign over the two-node link."""
+    with tempfile.TemporaryDirectory(prefix="projection-hold-") as directory:
+        root = Path(directory)
+        with Node("screen", root / "screen.sqlite3") as screen, Relay(screen.url) as link:
+            with Node("stage", root / "stage.sqlite3", peer=link.url) as stage:
+                prepare(stage.url)
+                enabled = call(stage.url, "POST", "/projection", payload={"session": "tour"})
+                if enabled["status"] != "enabled" or enabled["policy"] != "offer":
+                    raise AssertionError(enabled)
+                if [observation["sequence"] for observation in walk_out(stage.url, "tour")] != [1, 2]:
+                    raise AssertionError("The stage did not walk 1, 2")
+                hold = call(stage.url, "POST", "/projection/hold",
+                            payload={"session": "tour", "request_id": "H1", "sequence": 1})
+                if hold != {"status": "accepted", "request_id": "H1", "sequence": 1}:
+                    raise AssertionError(hold)
+                offer = call(stage.url, "POST", "/projection/offer",
+                             payload={"session": "tour", "offer_id": "O1"})["offer"]
+                if offer["through"] != 2 or offer["hold_sequence"] != 1:
+                    raise AssertionError(offer)
+                if call(link.url, "POST", "/projection/install",
+                        payload={"session": "tour", "offer": offer})["status"] != "installed":
+                    raise AssertionError("The handover was not installed")
+                first = call(link.url, "POST", "/projection/show",
+                             payload={"session": "tour", "show_id": "S1"})
+                if first["receipt"]["sequence"] != 1 or first["receipt"]["center"] != [1, 0]:
+                    raise AssertionError(first)
+                gate = link.arm("POST", "/projection/show", "drop")
+                try:
+                    call(link.url, "POST", "/projection/show",
+                         payload={"session": "tour", "show_id": "S2"})
+                except http.client.RemoteDisconnected:
+                    if gate.upstream_status != 200:
+                        raise AssertionError("The relay did not receive a successful reply")
+                else:
+                    raise AssertionError("The relay delivered a reply that should have been lost")
+                screen.restart()
+                link.target = screen.url
+                second = call(link.url, "POST", "/projection/show",
+                              payload={"session": "tour", "show_id": "S2"})
+                if second["receipt"]["sequence"] != 2:
+                    raise AssertionError(second)
+                receipts = call(link.url, "GET", "/projection/receipts",
+                                query={"session": "tour"})["receipts"]
+                if [receipt["sequence"] for receipt in receipts] != [1, 2]:
+                    raise AssertionError(receipts)
+                call(stage.url, "POST", "/projection/reconcile",
+                     payload={"session": "tour", "receipt": receipts[1]})
+                status = call(stage.url, "GET", "/projection", query={"session": "tour"})
+                if not status["pending"] or status["verified_sequences"] != [2]:
+                    raise AssertionError(status)
+                closing = call(stage.url, "POST", "/close",
+                               payload={"session": "tour", "receipt_id": "tour-record"}, expect=202)
+                if closing["status"] != "closing_pending":
+                    raise AssertionError(closing)
+                call(stage.url, "POST", "/projection/reconcile",
+                     payload={"session": "tour", "receipt": receipts[0]})
+                signed = call(stage.url, "POST", "/close",
+                              payload={"session": "tour", "receipt_id": "tour-record"})
+                record = signed["record"]
+                projection = record["projection"]
+                if [observation["sequence"] for observation in record["walk"]] != [1, 2] \
+                        or projection["hold_sequence"] != 1 \
+                        or [receipt["sequence"] for receipt in projection["receipts"]] != [1, 2]:
+                    raise AssertionError(record)
+                status = call(stage.url, "GET", "/projection", query={"session": "tour"})
+                if status["pending"] or status["hold"]["sequence"] != 1 \
+                        or status["verified_sequences"] != [1, 2]:
+                    raise AssertionError(status)
+                stage.restart()
+                readback = call(stage.url, "GET", "/records", query={"receipt_id": "tour-record"})
+                if readback["record"] != record:
+                    raise AssertionError(readback)
+
+                prepare(stage.url, "plain")
+                call(stage.url, "POST", "/projection", payload={"session": "plain"})
+                walk_out(stage.url, "plain")
+                offer = call(stage.url, "POST", "/projection/offer",
+                             payload={"session": "plain", "offer_id": "OP"})["offer"]
+                if offer["hold_sequence"] is not None:
+                    raise AssertionError(offer)
+                call(link.url, "POST", "/projection/install", payload={"session": "plain", "offer": offer})
+                shown = call(link.url, "POST", "/projection/show",
+                             payload={"session": "plain", "show_id": "SP"})
+                if shown["receipt"]["sequence"] != 2:
+                    raise AssertionError(shown)
+                reconcile_all(stage.url, link.url, "plain")
+                signed = call(stage.url, "POST", "/close",
+                              payload={"session": "plain", "receipt_id": "plain-record"})
+                if [receipt["sequence"] for receipt in signed["record"]["projection"]["receipts"]] != [2] \
+                        or [observation["sequence"] for observation in signed["record"]["walk"]] != [1, 2]:
+                    raise AssertionError(signed)
+
+                prepare(stage.url, "revisit")
+                call(stage.url, "POST", "/projection", payload={"session": "revisit"})
+                walk_out(stage.url, "revisit")
+                back = call(stage.url, "POST", "/moves",
+                            payload={"session": "revisit", "request_id": "B", "axis": "x", "target": 1})
+                if back["status"] != "started":
+                    raise AssertionError(back)
+                third = call(stage.url, "POST", "/step", payload={"session": "revisit", "axis": "x"})
+                if third["observation"]["sequence"] != 3 or third["observation"]["center"] != [1, 0]:
+                    raise AssertionError(third)
+                call(stage.url, "POST", "/projection/hold",
+                     payload={"session": "revisit", "request_id": "HR", "sequence": 1})
+                offer = call(stage.url, "POST", "/projection/offer",
+                             payload={"session": "revisit", "offer_id": "OR"})["offer"]
+                if offer["through"] != 3 or offer["hold_sequence"] != 1:
+                    raise AssertionError(offer)
+                call(link.url, "POST", "/projection/install", payload={"session": "revisit", "offer": offer})
+                first = call(link.url, "POST", "/projection/show",
+                             payload={"session": "revisit", "show_id": "SR1"})
+                if first["receipt"]["sequence"] != 1:
+                    raise AssertionError(first)
+                latest = call(link.url, "POST", "/projection/show",
+                              payload={"session": "revisit", "show_id": "SR2"})
+                if latest["receipt"]["sequence"] != 3:
+                    raise AssertionError(latest)
+                reconcile_all(stage.url, link.url, "revisit")
+                signed = call(stage.url, "POST", "/close",
+                              payload={"session": "revisit", "receipt_id": "revisit-record"})
+                if [receipt["sequence"] for receipt in signed["record"]["projection"]["receipts"]] != [1, 3] \
+                        or [observation["sequence"] for observation in signed["record"]["walk"]] != [1, 2, 3]:
+                    raise AssertionError(signed)
+
+                prepare(stage.url, "clash")
+                call(stage.url, "POST", "/projection", payload={"session": "clash"})
+                walk_out(stage.url, "clash")
+                offer = call(stage.url, "POST", "/projection/offer",
+                             payload={"session": "clash", "offer_id": "OC"})["offer"]
+                call(link.url, "POST", "/projection/install", payload={"session": "clash", "offer": offer})
+                conflict = call(stage.url, "POST", "/projection/hold",
+                                payload={"session": "clash", "request_id": "HC", "sequence": 1},
+                                expect=409)
+                if conflict["error"] != "hold_conflict":
+                    raise AssertionError(conflict)
+                stage.stop()
+                shown = call(link.url, "POST", "/projection/show",
+                             payload={"session": "clash", "show_id": "SC"})
+                if shown["receipt"]["sequence"] != 2:
+                    raise AssertionError(shown)
+                result = {
+                    "tour": {"hold": 1, "shown": [1, 2]},
+                    "plain": {"shown": [2]},
+                    "revisit": {"shown": [1, 3]},
+                    "clash": {"conflict": conflict["error"], "offline": 2},
+                }
+                print(json.dumps(result, ensure_ascii=False))
+
+
+def show_policy_exercise():
+    """Display-cutoff drill: an earlier designation redirects an offered pending frame."""
+    with tempfile.TemporaryDirectory(prefix="projection-show-") as directory:
+        root = Path(directory)
+        with Node("screen", root / "screen.sqlite3") as screen, Relay(screen.url) as link:
+            with Node("stage", root / "stage.sqlite3", peer=link.url, policy="show") as stage:
+                prepare(stage.url)
+                call(stage.url, "POST", "/projection", payload={"session": "tour"})
+                walk_out(stage.url, "tour")
+                offer = call(stage.url, "POST", "/projection/offer",
+                             payload={"session": "tour", "offer_id": "O1"})["offer"]
+                call(link.url, "POST", "/projection/install", payload={"session": "tour", "offer": offer})
+                hold = call(stage.url, "POST", "/projection/hold",
+                            payload={"session": "tour", "request_id": "H1", "sequence": 1})
+                if hold["status"] != "accepted":
+                    raise AssertionError(hold)
+                redirect = call(stage.url, "POST", "/projection/offer",
+                                payload={"session": "tour", "offer_id": "O2"})["offer"]
+                if redirect["hold_sequence"] != 1:
+                    raise AssertionError(redirect)
+                call(link.url, "POST", "/projection/install",
+                     payload={"session": "tour", "offer": redirect})
+                first = call(link.url, "POST", "/projection/show",
+                             payload={"session": "tour", "show_id": "S1"})
+                if first["receipt"]["sequence"] != 1:
+                    raise AssertionError(first)
+                second = call(link.url, "POST", "/projection/show",
+                              payload={"session": "tour", "show_id": "S2"})
+                if second["receipt"]["sequence"] != 2:
+                    raise AssertionError(second)
+                reconcile_all(stage.url, link.url, "tour")
+                signed = call(stage.url, "POST", "/close",
+                              payload={"session": "tour", "receipt_id": "tour-record"})
+                if [receipt["sequence"] for receipt in signed["record"]["projection"]["receipts"]] != [1, 2]:
+                    raise AssertionError(signed)
+
+                prepare(stage.url, "late")
+                call(stage.url, "POST", "/projection", payload={"session": "late"})
+                walk_out(stage.url, "late")
+                offer = call(stage.url, "POST", "/projection/offer",
+                             payload={"session": "late", "offer_id": "OL"})["offer"]
+                call(link.url, "POST", "/projection/install", payload={"session": "late", "offer": offer})
+                shown = call(link.url, "POST", "/projection/show",
+                             payload={"session": "late", "show_id": "SL"})
+                if shown["receipt"]["sequence"] != 2:
+                    raise AssertionError(shown)
+                conflict = call(stage.url, "POST", "/projection/hold",
+                                payload={"session": "late", "request_id": "HL", "sequence": 1},
+                                expect=409)
+                if conflict["error"] != "hold_conflict":
+                    raise AssertionError(conflict)
+                result = {"tour": {"redirect": 1, "shown": [1, 2]}, "late": {"conflict": conflict["error"]}}
+                print(json.dumps(result, ensure_ascii=False))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Exercise the two-node loopback fixture")
     parser.add_argument("--verify", action="store_true")
@@ -253,6 +480,8 @@ def main():
         if normal.returncode:
             return normal.returncode
     exercise()
+    projection_exercise()
+    show_policy_exercise()
     return 0
 
 

@@ -5,6 +5,8 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from projection.screen import initialize_screen_database, make_screen_handler
+from projection.stage import HttpScreenLink, ProjectionContext
 from viewer.http_service import initialize_database, make_handler
 
 
@@ -17,22 +19,12 @@ def send_json(handler, status, payload):
     handler.wfile.write(body)
 
 
-class ScreenHTTP(BaseHTTPRequestHandler):
-    def missing(self):
-        send_json(self, 404, {"error": "not_found", "message": "No such screen endpoint"})
-
-    def do_GET(self):
-        self.missing()
-
-    def do_POST(self):
-        self.missing()
-
-    def log_message(self, format, *args):
-        return
-
-
-def make_node_handler(role, path, peer):
-    base = make_handler(path) if role == "stage" else ScreenHTTP
+def make_node_handler(role, path, peer, policy):
+    if role == "stage":
+        projection = ProjectionContext(policy, HttpScreenLink(peer))
+        base = make_handler(path, projection=projection)
+    else:
+        base = make_screen_handler(path)
 
     class Handler(base):
         database_path = path
@@ -59,15 +51,15 @@ def main():
     parser.add_argument("--host", choices=("127.0.0.1",), default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--peer")
+    parser.add_argument("--policy", choices=("offer", "show"), default="offer")
     args = parser.parse_args()
     default_db = "microscope.sqlite3" if args.role == "stage" else "screen.sqlite3"
     path = args.db if args.db is not None else Path(default_db)
     if args.role == "stage":
         initialize_database(path)
     else:
-        with closing(sqlite3.connect(path)) as db:
-            db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-    handler = make_node_handler(args.role, path, args.peer)
+        initialize_screen_database(path)
+    handler = make_node_handler(args.role, path, args.peer, args.policy)
     with ThreadingHTTPServer((args.host, args.port), handler) as server:
         print(f"http://{args.host}:{server.server_port}", flush=True)
         try:
