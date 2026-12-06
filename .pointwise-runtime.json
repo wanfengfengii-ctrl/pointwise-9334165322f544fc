@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "kind": "api",
+  "setup": [],
+  "start": ["python3", "-B", "projection_host.py", "stage", "--host", "${POINTWISE_HOST}", "--port", "${POINTWISE_PORT}"],
+  "readiness_path": "/health",
+  "verify": ["python3", "-B", "projection_lab.py", "--verify"],
+  "demo": ["python3", "-B", "projection_lab.py"]
+}

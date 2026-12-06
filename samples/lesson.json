@@ -1,0 +1,10 @@
+{
+  "session": "weekend",
+  "slide_id": "pond",
+  "version": "v1",
+  "origin": [0, 0],
+  "route": [
+    {"axis": "x", "start": [0, 0], "end": [3, 0]},
+    {"axis": "y", "start": [3, 0], "end": [3, 3]}
+  ]
+}
